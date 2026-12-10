@@ -234,16 +234,23 @@ func (u *uiState) inputGroup(c *ui.Context, label, placeholder string, value *st
 // ── 操作：全部走后端 App 方法 ──
 
 // refreshID 刷新设备 ID（后端 RefreshID）。
+// 轮换含 VNC 服务重启（约 3~4 秒），放到后台执行避免卡界面，
+// 完成后经 Window.Update 切回主线程刷新状态。
 func (u *uiState) refreshID() {
-	res := u.app.RefreshID()
-	if ok, _ := res["ok"].(bool); ok {
-		if id, ok := res["id"].(string); ok && id != "" {
-			u.id = id
-		}
-		u.showToast("ID 已刷新: " + u.id)
-		return
-	}
-	u.showToast(resultError(res, "刷新失败"))
+	u.showToast("正在刷新 ID…")
+	go func() {
+		res := u.app.RefreshID()
+		u.win.Update(func() {
+			if ok, _ := res["ok"].(bool); ok {
+				if id, ok := res["id"].(string); ok && id != "" {
+					u.id = id
+				}
+				u.showToast("ID 已刷新: " + u.id)
+				return
+			}
+			u.showToast(resultError(res, "刷新失败"))
+		})
+	}()
 }
 
 // copyID 把当前 ID 写入剪贴板。

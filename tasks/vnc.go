@@ -23,6 +23,7 @@ const serviceName = "uvnc_service"
 
 type VNCService struct {
 	mu         sync.Mutex
+	opMu       sync.Mutex // 串行化服务安装/启停/重启，避免状态循环与轮换并发操作 SCM
 	isRunning  bool
 	hasConn    bool
 	serverPath string
@@ -98,6 +99,21 @@ func svcFromHandle(h windows.Handle) *mgr.Service {
 
 // EnsureService 确保 uvnc_service 已安装并运行；不存在则安装，未运行则启动
 func (s *VNCService) EnsureService() error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	return s.ensureServiceLocked()
+}
+
+// Restart 重启 VNC 服务，使新写入 ultravnc.ini 的配置生效。
+// winvnc 只在启动时读取一次 ini，运行中改文件不会被重载，必须重启服务进程。
+func (s *VNCService) Restart() error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.stopLocked()
+	return s.ensureServiceLocked()
+}
+
+func (s *VNCService) ensureServiceLocked() error {
 	if _, err := os.Stat(s.serverPath); os.IsNotExist(err) {
 		return fmt.Errorf("winvnc.exe 不存在: %s", s.serverPath)
 	}
@@ -209,34 +225,59 @@ func (s *VNCService) installAndStartService(scm windows.Handle) error {
 	return nil
 }
 
-// SetPassword 将 ID 作为 VNC 密码，用官方算法实时加密后写入配置
+// SetPassword 将 ID 作为 VNC 密码，用官方算法实时加密后写入配置。
+// 注意：winvnc 只在启动时读取一次 ini，写入后需 Restart 重启服务才生效。
 func (s *VNCService) SetPassword(id string) error {
 	encrypted := vncEncryptPassword(id)
 
 	// 只替换 passwd= 和 passwd2= 等号后面的值，不覆盖其他配置
-	s.replacePassword(s.configPath, encrypted)
-	return nil
+	return s.replacePassword(s.configPath, encrypted)
 }
 
-// replacePassword 只替换 ini 文件中 passwd= 和 passwd2= 的值，其他内容不动
-func (s *VNCService) replacePassword(configPath, encrypted string) {
+// replacePassword 只替换 ini 文件中 passwd= 和 passwd2= 的值，其他内容不动。
+// 文件不存在时创建最小配置；配置里没有 passwd 行时补进 [UltraVNC] 段；
+// 写入失败返回错误——密码写不进去不能静默通过（否则 ID 轮换成了空转）。
+func (s *VNCService) replacePassword(configPath, encrypted string) error {
 	data, err := os.ReadFile(configPath)
-	if err != nil {
-		return
+	var lines []string
+	switch {
+	case err == nil:
+		lines = strings.Split(string(data), "\n")
+	case os.IsNotExist(err):
+		lines = []string{"[UltraVNC]", "", "[admin]", "UseRegistry=0", "DisableTrayIcon=0", ""}
+	default:
+		return err
 	}
 
-	content := string(data)
-	lines := strings.Split(content, "\n")
+	replaced := false
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		lower := strings.ToLower(trimmed)
 		if strings.HasPrefix(lower, "passwd=") && !strings.HasPrefix(lower, "passwd2=") {
 			lines[i] = "passwd=" + encrypted
+			replaced = true
 		} else if strings.HasPrefix(lower, "passwd2=") {
 			lines[i] = "passwd2=" + encrypted
+			replaced = true
 		}
 	}
-	os.WriteFile(configPath, []byte(strings.Join(lines, "\n")), 0644)
+	if !replaced {
+		pwdLines := []string{"passwd=" + encrypted, "passwd2=" + encrypted}
+		idx := -1
+		for i, line := range lines {
+			if strings.TrimSpace(strings.ToLower(line)) == "[ultravnc]" {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 {
+			lines = append(lines[:idx+1], append(pwdLines, lines[idx+1:]...)...)
+		} else {
+			lines = append(lines, "[UltraVNC]")
+			lines = append(lines, pwdLines...)
+		}
+	}
+	return os.WriteFile(configPath, []byte(strings.Join(lines, "\n")), 0644)
 }
 
 func (s *VNCService) writeConfig(configPath, ultravncSection string) {
@@ -255,8 +296,14 @@ func (s *VNCService) writeConfig(configPath, ultravncSection string) {
 	os.WriteFile(configPath, []byte(updated), 0644)
 }
 
-// Stop 停止 VNC 服务
+// Stop 停止 VNC 服务，并等待其完全停止
 func (s *VNCService) Stop() {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.stopLocked()
+}
+
+func (s *VNCService) stopLocked() {
 	scm, err := openSCM()
 	if err != nil {
 		return
@@ -278,10 +325,30 @@ func (s *VNCService) Stop() {
 	if status.State == svc.Running {
 		svcFromHandle(svcH).Control(svc.Stop)
 	}
+	// 等待服务真正停下来，重启时立即 Start 才不会因 STOP_PENDING 失败
+	waitForState(svcFromHandle(svcH), svc.Stopped, 10*time.Second)
 
 	s.mu.Lock()
 	s.isRunning = false
 	s.mu.Unlock()
+}
+
+// waitForState 轮询等待服务进入目标状态，超时返回 false
+func waitForState(svcH *mgr.Service, want svc.State, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		status, err := svcH.Query()
+		if err != nil {
+			return false
+		}
+		if status.State == want {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }
 
 func (s *VNCService) isServiceRunning() bool {

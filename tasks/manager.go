@@ -4,10 +4,16 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
-const rotationInterval = 30 * time.Minute
+const (
+	// rotationInterval 密码使用超过该时长后，空闲时自动轮换
+	rotationInterval = 30 * time.Minute
+	// rotationCheckInterval 轮换条件的检查间隔
+	rotationCheckInterval = 30 * time.Second
+)
 
 type Manager struct {
 	config    Config
@@ -17,6 +23,9 @@ type Manager struct {
 	currentID string
 	logFile   string
 	done      chan struct{}
+
+	mu           sync.Mutex // 保护 currentID/pwdChangedAt，串行化 RefreshID
+	pwdChangedAt time.Time  // 当前密码写入 ini 的时刻（轮换计时起点）
 }
 
 func newManager(cfg Config, baseDir string) *Manager {
@@ -49,13 +58,28 @@ func (m *Manager) Initialize() {
 	m.log("应用启动成功")
 }
 
-// rotationLoop 定时轮换 ID，默认 30 分钟一次
+// rotationDue 判断自动轮换条件：密码已使用超过 rotationInterval 且当前无活跃连接。
+// 有连接时不轮换，密码超龄后等到空闲的下一次检查再轮换。
+func rotationDue(pwdAge time.Duration, hasActiveConn bool) bool {
+	return pwdAge >= rotationInterval && !hasActiveConn
+}
+
+// rotationLoop 定时检查轮换条件：密码使用超过半小时且当前空闲时轮换 ID。
+// 轮换会改写 ultravnc.ini 并重启 VNC 服务，新密码立即生效
+// （winvnc 只在启动时读一次 ini，不重启不生效）。
 func (m *Manager) rotationLoop() {
-	ticker := time.NewTicker(rotationInterval)
+	ticker := time.NewTicker(rotationCheckInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
+			m.mu.Lock()
+			age := time.Since(m.pwdChangedAt)
+			m.mu.Unlock()
+			m.vnc.RefreshConnectionState()
+			if !rotationDue(age, m.vnc.HasActiveConnection()) {
+				continue
+			}
 			if err := m.RefreshID(); err != nil {
 				m.log(fmt.Sprintf("定时轮换跳过: %v", err))
 			} else {
@@ -68,6 +92,9 @@ func (m *Manager) rotationLoop() {
 }
 
 func (m *Manager) currentStatus() StatusEvent {
+	m.mu.Lock()
+	id := m.currentID
+	m.mu.Unlock()
 	vncStatus := "已停止"
 	if m.vnc.IsRunning() {
 		vncStatus = "运行中"
@@ -82,14 +109,14 @@ func (m *Manager) currentStatus() StatusEvent {
 	} else if m.vnc.IsRunning() {
 		connStatus = "等待连接"
 	}
-	return StatusEvent{IP: m.localIP, ID: m.currentID, VNC: vncStatus, Redis: redisStatus, Conn: connStatus}
+	return StatusEvent{IP: m.localIP, ID: id, VNC: vncStatus, Redis: redisStatus, Conn: connStatus}
 }
 
 func (m *Manager) GetStatus() map[string]interface{} {
 	s := m.currentStatus()
 	return map[string]interface{}{
-		"localIP":             m.localIP,
-		"currentId":           m.currentID,
+		"localIP":             s.IP,
+		"currentId":           s.ID,
 		"vnc":                 s.VNC,
 		"redis":               s.Redis,
 		"connection":          s.Conn,
@@ -97,7 +124,12 @@ func (m *Manager) GetStatus() map[string]interface{} {
 	}
 }
 
+// RefreshID 轮换设备 ID：生成新 ID 写入 ultravnc.ini，重启 VNC 服务使新密码立即生效。
+// 有活跃连接时不允许轮换。
 func (m *Manager) RefreshID() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	m.vnc.RefreshConnectionState()
 	if m.vnc.HasActiveConnection() {
 		m.log("当前有活跃连接，跳过 ID 轮换")
@@ -106,7 +138,6 @@ func (m *Manager) RefreshID() error {
 	if m.currentID != "" && m.rdb != nil && m.rdb.IsConnected() {
 		m.rdb.Del(m.currentID)
 	}
-	// 不停止 VNC 服务，只更新配置文件中的密码
 
 	// 生成唯一 ID（最多重试 10 次）
 	var newID string
@@ -130,15 +161,22 @@ func (m *Manager) RefreshID() error {
 			break
 		}
 	}
-
-	m.currentID = newID
 	m.log(fmt.Sprintf("ID 已生成: %s", newID))
 
 	if err := m.vnc.SetPassword(newID); err != nil {
 		m.log(fmt.Sprintf("配置写入失败: %v", err))
 		return err
 	}
+	m.currentID = newID
+	m.pwdChangedAt = time.Now()
 	m.log("密码已更新")
+
+	// winvnc 只在启动时读一次 ini，必须重启服务新密码才生效
+	if err := m.vnc.Restart(); err != nil {
+		m.log(fmt.Sprintf("VNC 服务重启失败: %v", err))
+		return err
+	}
+	m.log("VNC 服务已重启，新密码生效")
 
 	// 如果 Redis 可用且未注册，尝试普通 SET（兼容旧逻辑）
 	if m.rdb != nil && m.rdb.IsConnected() {
@@ -192,7 +230,11 @@ func (m *Manager) Connect(remoteID, remoteIP string) error {
 	return m.vnc.LaunchViewer(targetIP, targetPort, remoteID)
 }
 
-func (m *Manager) CopyID() string { return m.currentID }
+func (m *Manager) CopyID() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.currentID
+}
 
 func (m *Manager) Shutdown() {
 	close(m.done)
@@ -203,7 +245,7 @@ func (m *Manager) Shutdown() {
 		m.log("已从控制中心注销")
 	}
 
-	// 设置随机密码，防止程序关闭后被连接
+	// 写入随机密码：winvnc 不重载 ini，该密码在下次服务启动时生效
 	randomPwd, err := generateID()
 	if err != nil {
 		m.log("生成随机密码失败")
@@ -211,9 +253,13 @@ func (m *Manager) Shutdown() {
 		if err := m.vnc.SetPassword(randomPwd); err != nil {
 			m.log("设置随机密码失败")
 		} else {
-			m.log("已设置随机密码，程序关闭后无法连接")
+			m.log("已写入随机密码")
 		}
 	}
+
+	// 停止 VNC 服务：运行中的服务仍持有旧密码，只有停下才真正断开与防连
+	m.vnc.Stop()
+	m.log("VNC 服务已停止")
 
 	if m.rdb != nil {
 		m.rdb.Close()
