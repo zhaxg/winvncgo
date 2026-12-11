@@ -28,7 +28,7 @@ powershell -File build.ps1
 
 - 使用 `D:\env\go-legacy-win7` 工具链构建 windows/amd64（可用 `-GoRoot` 覆盖）
 - `-ldflags "-H windowsgui"`：GUI 子系统，启动无控制台黑窗
-- 自动嵌入根目录 `app.ico` 作为 exe 图标
+- 自动嵌入根目录 `app.ico` 作为 exe 图标、`app.manifest` 作为 UAC 清单（requireAdministrator，启动即请求管理员权限）
 - 检测到 `upx` 时自动压缩产物（`--best --lzma`，与原 wails 构建一致）
 - 输出 `bin\winvncgo.exe`
 
@@ -40,6 +40,7 @@ powershell -File build.ps1
 
 - 主窗口：系统标准标题栏，420×570 固定大小
 - 托盘图标：右键打开多级菜单
+- 权限：启动时弹 UAC 请求管理员权限（服务安装、屏幕捕获都需要提升）
 - 日志：`winvncgo.log`（与可执行文件同目录）
 - 单实例：重复启动会激活已有窗口后退出
 
@@ -68,6 +69,7 @@ winvncgo/
 │   └── winvncgo.json        # 默认配置（含注释示例）
 ├── cmd/win7diag/            # Win7 环境诊断工具
 ├── app.ico                  # exe 图标（build.ps1 经 rsrc 嵌入）
+├── app.manifest             # UAC 清单 requireAdministrator（rsrc 嵌入）
 ├── build.ps1                # 构建脚本（输出 bin\winvncgo.exe）
 ├── go.mod
 └── go.sum

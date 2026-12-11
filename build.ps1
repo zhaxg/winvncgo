@@ -18,14 +18,22 @@ if (-not (Test-Path $go)) {
 $env:GOTOOLCHAIN = "local"
 
 try {
-    # 图标资源：根目录 app.ico（生成的 rsrc.syso 只在链接期间需要）
+    # 图标 + UAC 清单资源（生成的 rsrc.syso 只在链接期间需要）
+    $rsrcArgs = @("-arch=amd64", "-o", "rsrc.syso")
     if (Test-Path "app.ico") {
         Write-Host "嵌入 exe 图标: app.ico"
-        & $go run github.com/akavel/rsrc@latest -arch=amd64 -ico app.ico -o rsrc.syso
-        if ($LASTEXITCODE -ne 0) { exit 1 }
+        $rsrcArgs += @("-ico", "app.ico")
     } else {
         Write-Warning "app.ico 不存在，产物不带图标"
     }
+    if (Test-Path "app.manifest") {
+        Write-Host "嵌入 UAC 清单: app.manifest (requireAdministrator)"
+        $rsrcArgs += @("-manifest", "app.manifest")
+    } else {
+        Write-Warning "app.manifest 不存在，产物启动时不请求管理员权限"
+    }
+    & $go run github.com/akavel/rsrc@latest @rsrcArgs
+    if ($LASTEXITCODE -ne 0) { exit 1 }
 
     $outDir = Split-Path $Out -Parent
     if ($outDir) { New-Item -ItemType Directory -Force -Path $outDir | Out-Null }
